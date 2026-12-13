@@ -1,0 +1,17 @@
+hipep-server
+Copyright 2026 Krishna Das
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+This product includes modified files from Qwen4-35B-A3B-MTP-Quark-hip-ep
+(https://huggingface.co/amd/Qwen4-35B-A3B-MTP-Quark-hip-ep), in third_party/amd_spec/:
+  Modifications copyright (c) 2026 Advanced Micro Devices, Inc.
+  Licensed under the Apache License, Version 2.0.
+  Its NOTICE is in third_party/amd_spec/NOTICE.txt; the changes made here are listed in
+  third_party/amd_spec/CHANGES.md.
+
+Not included, downloaded by scripts/setup.sh under their own licenses:
+  - hip-ep (https://github.com/ROCm/hip-ep), MIT License
+  - TheRock ROCm runtime (https://github.com/ROCm/TheRock)
+  - amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32 and amd/Qwen4-35B-A3B-MTP-Quark-hip-ep model files,
+    derivatives of Qwen/Qwen4-35B-A3B (Copyright 2026 Alibaba Cloud), Apache License 2.0

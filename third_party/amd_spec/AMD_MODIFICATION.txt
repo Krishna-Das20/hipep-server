@@ -1,0 +1,34 @@
+Files written or modified in this study (2026-12-04, hip-ep on AMD Ryzen AI Max+ 395 / Radeon 8060S)
+
+Written (new files):
+- mtp_35b.onnx, mtp_35b.onnx.data: W4A16 ONNX graph of the model's 1-layer MTP head, built by export/build_mtp_35b.py
+  from the checkpoint's 31 mtp.* tensors (MatMul weights -> int4 RTN symmetric MatMulNBits, block 32, and QMoE for the
+  256 experts, with the target exporter's quantizer rules, export/rtn_w4.py; norms fp16 as 1 + weight). Its lm_head
+  initializers reference the target's own int4 lm_head bytes in target/text.onnx.data (no copy).
+- mtp_35b_v64k.onnx, .onnx.data, .onnx.lm_head.data: the same head with a draft-only sub-vocabulary: lm_head rows of
+  the 65,536 tokens of export/keep_65536.npy taken unchanged from the target's int4 lm_head, TopK over them, Gather
+  back to full token ids.
+- target/text_spec.onnx: graph-only rewrite of target/text.onnx (export/build_target_spec_35b.py): lm_head on every
+  row (the last-token prune removed), GPU two-stage argmax (next_ids, next_logit), extra output hc_last (layer-39
+  hyper-connection streams). Weights: target/text.onnx.data (unchanged).
+- target/text_spec_rb.onnx, target/text_advance.onnx: state-rollback graphs (export/build_target_rollback_35b.py):
+  text_spec.onnx + 61 per-row outputs of the state-op inputs, and a graph that re-runs only CausalConvWithState,
+  GatedDeltaNet and the engram convolution over the kept rows. Weights unchanged.
+- target/text_spec_np.onnx, target/text_spec_rb_np.onnx: the two graphs above without the pass-through graph output
+  past.1.ple_tokens (export/drop_passthrough_outputs_35b.py).
+- target/text_spec_eng_np.onnx, target/text_spec_rb_eng_np.onnx: the _np graphs with the 5 nodes of
+  target/engram.onnx prepended (export/build_target_engram_inline_35b.py); engram_embeddings is no longer an input;
+  the engram initializers reference target/engram.onnx.data (no copy).
+- export/hip-ep/*.patch: changes to ROCm/hip-ep (MIT-licensed source) against 50f521809 = main fda8b41cc + the perf
+  commit of PR #1628: grouped W4A8 dp4a GEMV at 2..8 rows (group_rows.patch); on top of it the K-per-thread rule of
+  the single-weight row kernel and the per-row fp16 GEMV (rows_k.patch as built, rows_k_with_test.patch with the
+  added numeric test). Not committed or submitted.
+
+Modified:
+- In the staged copy of mtp_35b.onnx the external-data location of its two lm_head initializers is
+  "target/text.onnx.data" (locally the graph sat next to text.onnx.data), and in both MTP graphs the local paths in
+  the metadata entries `src` / `lm_head` are replaced by placeholders. No other graph change.
+
+Unchanged (as published): every other file under target/ (the int4 RTN hip-ep target model of
+amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32, revision 280dcaad), source/checkpoint-config.json,
+source/target-README.md.

@@ -1,0 +1,28 @@
+Qwen4-35B-A3B-MTP-Quark-hip-ep
+Modifications copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+
+This repository contains derivative works of the following, each licensed under the Apache License, Version 2.0
+(full text in LICENSE; you may not use these files except in compliance with that License):
+
+1. Qwen4-35B-A3B (including its multi-token-prediction head, the source of the MTP graphs)
+   https://huggingface.co/Qwen/Qwen4-35B-A3B
+   Copyright 2026 Alibaba Cloud
+   Licensed under the Apache License, Version 2.0.
+
+2. Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32 (the hip-ep target under target/, revision 280dcaad)
+   https://huggingface.co/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32
+   A quantized derivative of Qwen/Qwen4-35B-A3B by Advanced Micro Devices, Inc.
+   Licensed under the Apache License, Version 2.0.
+
+Modifications made by Advanced Micro Devices, Inc. (details in AMD_MODIFICATION.txt):
+- the checkpoint's 1-layer MTP head converted to W4A16 ONNX graphs for hip-ep (int4 RTN quantization of its weights,
+  graph construction; mtp_35b*.onnx);
+- speculative-decoding, state-rollback and merged-engram graphs derived from the target's text.onnx (target/text_spec*,
+  target/text_advance.onnx);
+- export, check and benchmark scripts (export/, scripts/) and measurement records (results/).
+
+export/hip-ep/ contains changes to ROCm/hip-ep (https://github.com/ROCm/hip-ep), which is licensed under the MIT
+License.
+
+Unless required by applicable law or agreed to in writing, the files in this repository are distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.

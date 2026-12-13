@@ -1,0 +1,401 @@
+--- a/scripts/spec_bench_35b.py
++++ b/scripts/spec_bench_35b.py
+@@ -42,7 +42,7 @@
+ 
+ EOS = {248046, 248044}
+ V = 248320
+-PREFETCH = os.name == "nt"
++PREFETCH = os.name == "nt"  # Linux: page cache handles it
+ 
+ 
+ def ext_info(onnx_path, name):
+@@ -158,8 +158,7 @@
+         self.cdev = gpu.ort.OrtDevice.make("gpu", 0, AMD_VENDOR_ID)._get_c_device()
+         self.ones = gpu.put(np.ones(slots, np.int64))
+         self.i32 = gpu.put(np.arange(slots + 2, dtype=np.int32))
+-        self.rot = gpu.put(np.concatenate([np.tile(np.arange(t, dtype=np.int64), 3) for t in range(1, slots + 1)]))
+-        self._pos = {}
++        self._keep = {}   # Linux/512k patch: per-call uploads, kept alive until the next bind of the same name
+ 
+     def bind(self, io, name, kind, a, s=None):
+         b = io._iobinding.bind_input
+@@ -168,16 +167,17 @@
+         elif kind == "i32":
+             b(name, self.cdev, np.int32, [1], self.i32.data_ptr() + 4 * a)
+         elif kind == "rot":
+-            b(name, self.cdev, np.int64, [3, 1, a], self.rot.data_ptr() + 8 * (3 * a * (a - 1) // 2))
++            v = self.gpu.put(np.tile(np.arange(a, dtype=np.int64), 3))
++            self._keep[(id(io), name)] = v
++            b(name, self.cdev, np.int64, [3, 1, a], v.data_ptr())
+         else:
+-            if s not in self._pos:
+-                p = np.arange(self.slots, dtype=np.int64)[:, None, None] + np.arange(s, dtype=np.int64)[None, None, :]
+-                self._pos[s] = self.gpu.put(np.ascontiguousarray(np.broadcast_to(p, (self.slots, 3, s))))
+-            b(name, self.cdev, np.int64, [3, 1, s], self._pos[s].data_ptr() + 8 * 3 * s * a)
++            v = self.gpu.put(np.tile(np.arange(a, a + s, dtype=np.int64), 3))
++            self._keep[(id(io), name)] = v
++            b(name, self.cdev, np.int64, [3, 1, s], v.data_ptr())
+ 
+ 
+ # --------------------------------------------------------------------------- target
+-FEATS = ("hc_last",)
++FEATS = ("hc_last", "dflash_taps")
+ 
+ 
+ class Target:
+@@ -219,6 +219,10 @@
+         self.cur = 0
+         self.calls = self.rows = 0
+         self.t_host = self.t_run = 0.0
++        # last-row graphs (make_last_row_graph.py): lm_head/argmax only on rows [logits_from:]; decode binds 0
++        self.has_from = "logits_from" in [i.name for i in sess.get_inputs()]
++        self.from0 = gpu.put(np.zeros(1, np.int64)) if self.has_from else None
++        self.last_only = False    # set by the caller around prefill calls: only the last row's next id is needed
+ 
+     def reset(self):
+         for b in range(2):
+@@ -293,6 +297,8 @@
+                 io = self.sess.io_binding()
+                 for n, (dt, shape, o, _) in f["segs"].items():
+                     io._iobinding.bind_input(n, self.tables.cdev, dt, shape, f["pack"].data_ptr() + o)
++                if self.has_from:
++                    io.bind_ortvalue_input("logits_from", self.from0)
+                 if "eng" in f:
+                     io.bind_ortvalue_input("engram_embeddings", f["eng"])
+                 io.bind_ortvalue_output("next_ids", f["out_ids"])
+@@ -369,6 +375,8 @@
+         io.bind_ortvalue_input("rotary_position_ids",
+                                g.put(np.broadcast_to(np.arange(total, dtype=np.int64), (3, 1, total)).copy()))
+         io.bind_ortvalue_input("past_sequence_length", g.put(np.array([pos0], np.int32)))
++        if self.has_from:
++            io.bind_ortvalue_input("logits_from", g.put(np.array([s - 1 if self.last_only else 0], np.int64)))
+         names = ["next_ids"] + ([self.need] if self.need else [])
+         for n in names:  # first: get_outputs() follows the binding order
+             io.bind_output(n, "cpu")
+@@ -379,7 +387,8 @@
+             if n in names:
+                 continue
+             if n in FEATS or n == "next_logit":
+-                shape = [1, s] if n == "next_logit" else [1, s, self.width[n]]
++                rows = 1 if (n == "next_logit" and self.has_from and self.last_only) else s
++                shape = [1, rows] if n == "next_logit" else [1, s, self.width[n]]
+                 io.bind_ortvalue_output(n, g.empty(shape, np.float16))
+             elif n == "logits":
+                 io.bind_ortvalue_output(n, g.empty([1, s, V], np.float16))
+@@ -452,6 +461,7 @@
+     def __init__(self, sess, gpu, slots, emb):
+         self.sess, self.gpu, self.slots, self.emb = sess, gpu, slots, emb
+         self.need = "hc_last"
++        self.base = 0   # windowed drafter: K/V of position p lives at cache index p - base (0 = whole context)
+         ins = {i.name: i for i in sess.get_inputs()}
+         nkv, hd = ins["past_key"].shape[1], ins["past_key"].shape[3]
+         self.k = gpu.zeros([1, nkv, slots, hd], np.float16)
+@@ -471,7 +481,7 @@
+         self.tables = tables
+ 
+     def _run_fast(self, ids, hidden, pos0, t):
+-        m, total = len(ids), pos0 + len(ids)
++        m, total = len(ids), pos0 + len(ids) - self.base
+         g, tb = self.gpu, self.tables
+         f = self._fastctx.get(m)
+         if f is None:
+@@ -498,7 +508,7 @@
+             io._iobinding.bind_input("hidden_hc", tb.cdev, np.float16, [1, m, self.hc], hidden.ptr)
+         else:
+             io.bind_ortvalue_input("hidden_hc", g.put(np.asarray(hidden, np.float16).reshape(1, m, -1)))
+-        tb.bind(io, "position_ids", "pos", pos0, m)
++        tb.bind(io, "position_ids", "pos", pos0, m)          # true positions (RoPE); cache index is pos - base
+         tb.bind(io, "seqlens_k", "i32", total - 1)
+         tb.bind(io, "total_seq_len", "i32", total)
+         self.sess.run_with_iobinding(io)
+@@ -512,7 +522,7 @@
+         returns per-row draft id, prob and the HC stream out."""
+         t = time.perf_counter()
+         m, total = len(ids), pos0 + len(ids)
+-        assert total <= self.slots
++        assert total - self.base <= self.slots and pos0 >= self.base, (pos0, m, self.base)
+         if self.tables is not None and m <= 16:
+             return self._run_fast(ids, hidden, pos0, t)
+         g = self.gpu
+@@ -521,8 +531,8 @@
+         io.bind_ortvalue_input("hidden_hc", g.put(hidden.reshape(1, m, -1).astype(np.float16)))
+         pos = np.arange(pos0, total, dtype=np.int64)
+         io.bind_ortvalue_input("position_ids", g.put(np.broadcast_to(pos, (3, 1, m)).copy()))
+-        io.bind_ortvalue_input("seqlens_k", g.put(np.array([total - 1], np.int32)))
+-        io.bind_ortvalue_input("total_seq_len", g.put(np.array([total], np.int32)))
++        io.bind_ortvalue_input("seqlens_k", g.put(np.array([total - self.base - 1], np.int32)))
++        io.bind_ortvalue_input("total_seq_len", g.put(np.array([total - self.base], np.int32)))
+         for n in ("draft_ids", "draft_prob", "hidden_hc_out"):
+             io.bind_output(n, "cpu")
+         io.bind_ortvalue_input("past_key", self.k)
+@@ -544,7 +554,129 @@
+         return r
+ 
+ 
++# --------------------------------------------------------------------------- DFlash2 block drafter
++class Block:
++    """DFlash2 block graph (build_dflash2_35b.py). One call drafts the tokens at anchor_pos + 1 .. anchor_pos + S on
++    top of the accumulated context K/V, which holds exactly the positions before the anchor: the call appends the
++    target's feature rows `ctx` (positions ctx_pos0 ..) and runs the block [anchor, mask x (B - 1)]; the greedy lattice
++    walk runs in the graph. Port of pipeline/flashnext/spec_bench_fn.py Block.
++    Fast path (--fast): ctx rows bound by device pointer when they are a DevRows view of the target's feature output;
++    the context K/V in two ping-pong buffers per layer at full capacity, bound as views of the current length (the
++    graph concatenates past and new rows, so present never aliases past); positions as views of a GPU arange table;
++    block embeddings and the anchor id in kept buffers; outputs to kept buffers, only draft ids / gates fetched."""
++
++    def __init__(self, sess, gpu, emb, slots, window=2048):
++        import onnx
++        self.sess, self.gpu, self.emb, self.slots, self.window = sess, gpu, emb, slots, window
++        meta = {p.key: p.value for p in onnx.load(sess._model_path, load_external_data=False).metadata_props}
++        self.B, self.S, self.mask_id = int(meta["block"]), int(meta["slots"]), int(meta["mask_token_id"])
++        self.need = "dflash_taps"
++        self.mask_row = self.emb([self.mask_id])
++        ins = {i.name: i for i in sess.get_inputs()}
++        self.kv = [n[len("past_"):] for n in ins if n.startswith("past_")]
++        self.kvshape = {n: list(ins["past_" + n].shape) for n in self.kv}
++        self.width = ins["ctx_taps"].shape[2]
++        self.heads = [o.name for o in sess.get_outputs() if not o.name.startswith("present_")]
++        self.calls, self.ms = 0, 0.0
++        self.tables, self.zero_kv = None, False
++
++    def enable_fast(self, tables):
++        self.tables = tables
++        g = self.gpu
++        self.ar = g.put(np.arange(self.slots + 2 * self.B, dtype=np.int64))
++        self.kvbuf = {n: [g.zeros(self._shape(n, self.slots), np.float16) for _ in range(2)] for n in self.kv}
++        self.blk_host = np.zeros((1, self.B, self.emb.t.shape[1]), np.float16)
++        self.blk = g.put(self.blk_host)
++        self.anchor = g.zeros([1, 1], np.int64)
++        self.outs = {"draft_ids": g.empty([1, self.S], np.int64), "draft_scores": g.empty([1, self.S], np.float32),
++                     "conf": g.empty([1, self.S], np.float32)}
++
++    def reset(self):
++        self.P, self.cur, self.base = 0, 0, 0
++        if self.tables is None:
++            self.past = {n: self.gpu.zeros(self._shape(n, 0), np.float16) for n in self.kv}
++
++    def _shape(self, n, P):
++        s = list(self.kvshape[n])
++        s[2] = P
++        return s
++
++    def run(self, ctx, ctx_pos0, anchor, anchor_pos):
++        t = time.perf_counter()
++        c = len(ctx)
++        # Long-context patch: the drafter was trained with a 2048-token sliding window. On the first call of a long
++        # prompt keep only the most recent rows (room left for DRAFT_RESERVE new tokens) and rebase positions to the
++        # kept window; RoPE attention depends only on relative positions, so this is the windowed context exactly.
++        if self.P == 0 and self.base == 0 and c + self.B + DRAFT_RESERVE > self.window:
++            keep = self.window - self.B - DRAFT_RESERVE
++            drop = c - keep
++            ctx, c, self.base = ctx[drop:], keep, drop
++            ctx_pos0 += drop   # the kept rows start `drop` positions later
++        ctx_pos0, anchor_pos = ctx_pos0 - self.base, anchor_pos - self.base
++        assert ctx_pos0 == self.P and anchor_pos == self.P + c, (ctx_pos0, self.P, c, anchor_pos)
++        assert self.P + c + self.B <= min(self.window, self.slots), "context beyond the drafter's sliding window"
++        if self.tables is not None:
++            return self._run_fast(ctx, ctx_pos0, anchor, anchor_pos, t)
++        g = self.gpu
++        io = self.sess.io_binding()
++        io.bind_ortvalue_input("ctx_taps", g.put(np.asarray(ctx, np.float16)[None]))
++        io.bind_ortvalue_input("ctx_pos", g.put(np.arange(ctx_pos0, ctx_pos0 + c, dtype=np.int64)[None]))
++        blk = np.concatenate([self.emb([anchor]), np.repeat(self.mask_row, self.B - 1, 0)])
++        io.bind_ortvalue_input("block_embeds", g.put(blk[None]))
++        io.bind_ortvalue_input("block_pos", g.put(np.arange(anchor_pos, anchor_pos + self.B, dtype=np.int64)[None]))
++        io.bind_ortvalue_input("anchor_id", g.put(np.array([[anchor]], np.int64)))
++        for n in self.heads:
++            io.bind_output(n, "cpu")
++        new = {}
++        for n in self.kv:
++            io.bind_ortvalue_input("past_" + n, self.past[n])
++            v = g.empty(self._shape(n, self.P + c), np.float16)
++            io.bind_ortvalue_output("present_" + n, v)
++            new[n] = v
++        self.sess.run_with_iobinding(io)
++        o = io.get_outputs()
++        r = {n: o[j].numpy() for j, n in enumerate(self.heads)}
++        self.past = new
++        return self._done(r["draft_ids"], r["conf"], c, t)
++
++    def _run_fast(self, ctx, ctx_pos0, anchor, anchor_pos, t):
++        g, tb = self.gpu, self.tables
++        c = len(ctx)
++        io = self.sess.io_binding()
++        bi = io._iobinding.bind_input
++        bo = io._iobinding.bind_output
++        if isinstance(ctx, DevRows):
++            assert ctx.width == self.width, (ctx.width, self.width)
++            bi("ctx_taps", tb.cdev, np.float16, [1, c, self.width], ctx.ptr)
++        else:
++            io.bind_ortvalue_input("ctx_taps", g.put(np.asarray(ctx, np.float16)[None]))
++        bi("ctx_pos", tb.cdev, np.int64, [1, c], self.ar.data_ptr() + 8 * ctx_pos0)
++        bi("block_pos", tb.cdev, np.int64, [1, self.B], self.ar.data_ptr() + 8 * anchor_pos)
++        self.blk_host[0, 0] = self.emb([anchor])[0]
++        self.blk_host[0, 1:] = self.mask_row[0]
++        self.blk.update_inplace(self.blk_host)
++        self.anchor.update_inplace(np.array([[anchor]], np.int64))
++        io.bind_ortvalue_input("block_embeds", self.blk)
++        io.bind_ortvalue_input("anchor_id", self.anchor)
++        for n, v in self.outs.items():
++            io.bind_ortvalue_output(n, v)
++        src, dst = self.cur, 1 - self.cur
++        for n in self.kv:
++            bi("past_" + n, tb.cdev, np.float16, self._shape(n, self.P), self.kvbuf[n][src].data_ptr())
++            bo("present_" + n, tb.cdev, np.float16, self._shape(n, self.P + c), self.kvbuf[n][dst].data_ptr())
++        self.sess.run_with_iobinding(io)
++        self.cur = dst
++        return self._done(self.outs["draft_ids"].numpy(), self.outs["conf"].numpy(), c, t)
++
++    def _done(self, ids, conf, c, t):
++        self.P += c
++        self.calls += 1
++        self.ms += (time.perf_counter() - t) * 1e3
++        return [int(x) for x in ids[0]], [float(x) for x in conf[0]]
++
++
+ PREFILL_CHUNK = 256
++DRAFT_RESERVE = 300   # long-context patch: new tokens the windowed drafter context must still fit
+ DRAFT_LOG = os.environ.get("SPEC_BENCH_DRAFT_LOG") == "1"   # stats["draft_log"]: the drafter's output per step
+ 
+ 
+@@ -671,6 +803,84 @@
+     return out, stats
+ 
+ 
++def decode_block(tg, dr, prompt, max_new, k, tau, cap=None, kmin=0, rollback=False):
++    """DFlash2: each verify takes up to k of the block's drafts (cut at the first draft whose gate < tau, once kmin
++    drafts are in; width capped at cap rows), and the next block is drafted from the rows the verify kept."""
++    tg.reset()
++    dr.reset()
++    n = len(prompt)
++    tp = time.perf_counter()
++    y, fh = tg.prefill(prompt, PREFILL_CHUNK)
++    prefill_s = time.perf_counter() - tp
++    out = [y[-1]]
++    d_ids, d_gate = dr.run(fh, 0, out[0], n)
++    t0 = time.perf_counter()
++    calls0, rows0, dcalls0, dms0, ams0 = tg.calls, tg.rows, dr.calls, dr.ms, tg.adv_ms
++    th0, tr0 = tg.t_host, tg.t_run
++    tg.host_log = []
++    C = n
++    seq = list(prompt)
++    pending = [out[0]]
++    stats = dict(iters=0, accepted=0, drafted=0, refed=0, rolled=0, acc_hist=[0] * (k + 1), width_hist={},
++                 offered=[0] * (k + 1), accepted_at=[0] * (k + 1), gate_log=[])
++    while len(out) < max_new and out[-1] not in EOS:
++        kk = k if cap is None else max(0, min(k, cap - len(pending)))
++        drafts = []
++        for j, (d, p) in enumerate(zip(d_ids[:kk], d_gate[:kk])):
++            if tau is not None and j >= kmin and p < tau:
++                break
++            drafts.append(d)
++        rows = pending + drafts
++        np_ = len(pending)
++        stats["refed"] += np_ - 1
++        stats["width_hist"][len(rows)] = stats["width_hist"].get(len(rows), 0) + 1
++        y, fh = tg.run(rows, C, seq)
++        a = 0
++        while a < len(drafts) and drafts[a] == y[np_ - 1 + a]:
++            a += 1
++        new = drafts[:a] + [y[np_ - 1 + a]]
++        stats["iters"] += 1
++        stats["accepted"] += a
++        stats["drafted"] += len(drafts)
++        stats["acc_hist"][a] += 1
++        for j in range(len(drafts)):
++            stats["offered"][j + 1] += 1
++            stats["accepted_at"][j + 1] += int(j < a)
++        # (slot, gate, accepted) of each offered draft up to and including the first rejected one: calibrates tau
++        for j in range(min(a + 1, len(drafts))):
++            stats["gate_log"].append([j, round(d_gate[j], 4), int(j < a)])
++        C_old = C
++        if a == len(drafts):
++            tg.adopt()
++            C += len(rows)
++            seq += rows
++            pending = [new[-1]]
++        elif rollback:
++            tg.advance(np_ + a)
++            seq += rows[:np_ + a]
++            C += np_ + a
++            stats["rolled"] += 1
++            pending = [new[-1]]
++        else:
++            pending = pending + new
++        out.extend(new)
++        if len(out) >= max_new or any(t in EOS for t in new):
++            break
++        r0, r1 = np_ - 1, np_ + a
++        d_ids, d_gate = dr.run(fh[r0:r1], C_old + r0, new[-1], C_old + r1)
++    dt = time.perf_counter() - t0
++    for i, t in enumerate(out):
++        if t in EOS:
++            out = out[:i + 1]
++            break
++    out = out[:max_new]
++    stats.update(prefill_s=prefill_s, decode_s=dt, target_calls=tg.calls - calls0, target_rows=tg.rows - rows0,
++                 draft_calls=dr.calls - dcalls0, draft_ms=dr.ms - dms0, advance_ms=tg.adv_ms - ams0,
++                 target_host_ms=(tg.t_host - th0) * 1e3, target_run_ms=(tg.t_run - tr0) * 1e3,
++                 new_tokens=len(out) - 1)
++    return out, stats
++
++
+ # --------------------------------------------------------------------------- prompts
+ def load_template(path):
+     import jinja2
+@@ -697,6 +907,8 @@
+     ap.add_argument("--therock-bin", required=True)
+     ap.add_argument("--target", required=True, help="target spec graph (build_target_spec_35b.py)")
+     ap.add_argument("--drafter", action="append", default=[], help="NAME=PATH of an MTP step graph (build_mtp_35b.py)")
++    ap.add_argument("--block-drafter", action="append", default=[],
++                    help="NAME=PATH of a DFlash2 block graph (build_dflash2_35b.py); the target needs dflash_taps")
+     ap.add_argument("--advance", default=None, help="state advance graph for :b arms (default text_advance.onnx)")
+     ap.add_argument("--arms", default="none")
+     ap.add_argument("--questions", default=None)
+@@ -740,6 +952,9 @@
+     tg = Target(make_session(ort, devs, a.target), gpu, a.slots, mdir, adv)
+     target_load_s = time.perf_counter() - t
+     drafters = {name: Chain(s, gpu, a.slots, tg.emb) for name, s in dsess.items()}
++    for spec in a.block_drafter:
++        name, path = spec.split("=", 1)
++        drafters[name] = Block(make_session(ort, devs, path), gpu, tg.emb, a.slots)
+     for name, d in drafters.items():
+         assert d.need in tg.out_names, f"target graph has no `{d.need}` output needed by {name}"
+         d.zero_kv = a.zero_kv in ("drafter", "both")
+@@ -754,6 +969,8 @@
+         for d in drafters.values():
+             d.enable_fast(tables)
+ 
++    if a.prompt and a.prompt.startswith("@"):
++        a.prompt = open(a.prompt[1:], encoding="utf-8").read()
+     prompts = ([("prompt", {"question_id": 0, "turns": [a.prompt]})] if a.prompt
+                else spec_bench_prompts(a.questions, a.per_task, a.limit))
+     results = dict(config=vars(a), target_load_s=target_load_s,
+@@ -781,6 +998,8 @@
+                 raise ValueError(f"arm {arm}: unknown option {r}")
+         d = drafters[name]
+         tg.need = d.need
++        if isinstance(d, Block):
++            return decode_block(tg, d, ids, a.max_new, int(k), tau, cap, kmin, rollback)
+         return decode_chain(tg, d, ids, a.max_new, int(k), tau, cap, kmin, rollback)
+ 
+     for pi, (task, q) in enumerate(prompts):
+--- a/scripts/hipep_session.py
++++ b/scripts/hipep_session.py
+@@ -13,13 +13,14 @@
+     ep_dir, therock_bin = os.path.abspath(ep_dir), os.path.abspath(therock_bin)
+     for d in (ep_dir, therock_bin):
+         os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
+-        os.add_dll_directory(d)
++        if os.name == "nt":
++            os.add_dll_directory(d)
+     os.environ["HIPDNN_EP_STRICT"] = "1"
+     # 8-row calls (DFlash2 blocks, width-8 verifies) leave the int4 dp4a kernel at hip-ep's default of 7
+     # (DFlash2 call 6.1 -> 8.4 ms)
+     os.environ.setdefault("HIPDNN_EP_MATMUL_DP4A_MAX_M", "8")
+     import onnxruntime as ort
+-    ort.register_execution_provider_library("hipgpu", os.path.join(ep_dir, "hipgpu.dll"))
++    ort.register_execution_provider_library("hipgpu", os.path.join(ep_dir, "hipgpu.dll" if os.name == "nt" else "libhipgpu.so"))
+     devs = [d for d in ort.get_ep_devices() if d.ep_name == "hipgpu"]
+     assert devs, "no hipgpu device"
+     return ort, devs
